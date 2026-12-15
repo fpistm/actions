@@ -28,6 +28,10 @@ Pattern to build one or more example(s). Default `""` to build all examples foun
 
 JSON file containing the build configuration. Default `""` to use default configuration.
 
+### `github-token`
+
+Token used to read the PR description and clone the core for the [`/use-core-repo`](#dynamic-core-repository-selection-via-pr-description) keyword. Default `${{ github.token }}`, so there is no need to set `GITHUB_TOKEN` in the workflow.
+
 ## Outputs
 
 ### `compile-result`
