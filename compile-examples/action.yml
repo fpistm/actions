@@ -21,7 +21,7 @@ inputs:
     description: 'JSON file containing the build configuration'
     default: ''
   github-token:
-    description: 'Token used to read the PR description and clone the core (/use-core-repo)'
+    description: 'Token used to read the PR description and clone the repositories (/use-core-repo, /use-lib-repo)'
     default: ${{ github.token }}
 outputs:
   compile-result: # id of output

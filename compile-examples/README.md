@@ -16,6 +16,8 @@ The version of arduino-cli to use. Default `"latest"`.
 
 List of library dependencies to install (comma separated). Default `""`.
 
+The latest released versions are installed. To use the repository version of a library, see [`/use-lib-repo`](#dynamic-library-repository-selection-via-pr-description).
+
 ### `additional-url`
 
 Additional URL for the board manager. Default `"https://github.com/stm32duino/BoardManagerFiles/raw/main/package_stmicroelectronics_index.json"`.
@@ -30,7 +32,7 @@ JSON file containing the build configuration. Default `""` to use default config
 
 ### `github-token`
 
-Token used to read the PR description and clone the core for the [`/use-core-repo`](#dynamic-core-repository-selection-via-pr-description) keyword. Default `${{ github.token }}`, so there is no need to set `GITHUB_TOKEN` in the workflow.
+Token used to read the PR description and clone the repositories for the [`/use-core-repo`](#dynamic-core-repository-selection-via-pr-description) and [`/use-lib-repo`](#dynamic-library-repository-selection-via-pr-description) keywords. Default `${{ github.token }}`, so there is no need to set `GITHUB_TOKEN` in the workflow.
 
 ## Outputs
 
@@ -72,6 +74,44 @@ When the action runs, it will:
 > [!Note]
 > The last occurrence of the `/use-core-repo` keyword in the PR description takes precedence if multiple are present.
 
+## Dynamic Library Repository Selection via PR Description
+
+When a PR depends on library changes which are not released yet, add a `/use-lib-repo` keyword in the PR description
+to use the library repository instead of the released version. It can be combined with `/use-core-repo`.
+
+### Usage
+
+Use the default branch of a library:
+
+```
+/use-lib-repo STM32RTC
+```
+
+Or a specific PR of this library:
+
+```
+/use-lib-repo STM32RTC#123
+```
+
+For several libraries, add one keyword per line:
+
+```
+/use-lib-repo STM32RTC
+/use-lib-repo STM32FreeRTOS#123
+/use-lib-repo arduino-libraries/SD
+```
+
+The argument is the **repository** name (`STM32RTC`), not the library name used by the `libraries` input (`STM32duino RTC`).
+The owner is optional and defaults to `stm32duino`.
+
+When the action runs, for each library it will:
+1. Clone the repository and checkout the specified PR, if any
+2. Install its missing dependencies (`depends` field of `library.properties`)
+3. Replace the released version, if it was installed by the `libraries` input or as a dependency
+
+> [!Note]
+> The last occurrence takes precedence if the same repository is present several times.
+
 ## Example usage
 
 ```yaml
@@ -86,6 +126,7 @@ with:
 
 > [!Tip]
 > To use the core repository, add `/use-core-repo` in your PR description. To test against a specific PR, add `/use-core-repo #1234`.
+> To use a library repository, add `/use-lib-repo STM32RTC` or `/use-lib-repo STM32RTC#123`.
 
 #### Output the result on failure
 

@@ -41,9 +41,37 @@ tar --extract --file="$HOME/$CLI_ARCHIVE" --directory="$HOME/bin" || {
 # Add arduino-cli to the PATH
 export PATH=$PATH:$HOME/bin
 
-# Scan PR description for the keyword: /use-core-repo with optional PR number
-# Example: /use-core-repo or /use-core-repo #1234
+# Remove leading/trailing spaces
+trim() {
+  sed --expression='s/^[[:space:]]*//' --expression='s/[[:space:]]*$//' <<<"$1"
+}
+
+# Print the value of a library.properties field
+# $1: library path, $2: field name
+library_property() {
+  trim "$(sed --quiet "s/^$2=//p" "$1/library.properties" | head --lines=1)"
+}
+
+# Print the path of an installed library
+# $1: library name, as defined in its library.properties
+installed_library_path() {
+  local properties
+  for properties in "$LIBRARIES_PATH"/*/library.properties; do
+    if [ -f "$properties" ] && [ "$(library_property "${properties%/*}" name)" = "$1" ]; then
+      echo "${properties%/*}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Scan PR description for the keywords:
+# - /use-core-repo with optional PR number
+#   Example: /use-core-repo or /use-core-repo #1234
+# - /use-lib-repo with a library repository and optional PR number, one keyword per library
+#   Example: /use-lib-repo STM32RTC or /use-lib-repo STM32RTC#123
 CORE_PR_NUMBER=""
+LIB_REPOS=()
 USE_CORE_REPO="false"
 EFFECTIVE_ADDITIONAL_URL="$ADDITIONAL_URL"
 if [ -n "$GITHUB_TOKEN" ] && [ -n "$GITHUB_REPOSITORY" ] && [ -f "${GITHUB_EVENT_PATH:-}" ]; then
@@ -56,8 +84,9 @@ except Exception:
     pass
 " 2>/dev/null)
   if [ -n "$PR_NUMBER" ]; then
-    echo "Scanning PR #$PR_NUMBER description for /use-core-repo keyword..."
-    RESULT=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.body // ""' 2>/dev/null | python3 -c "
+    echo "Scanning PR #$PR_NUMBER description for /use-core-repo and /use-lib-repo keywords..."
+    PR_BODY=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.body // ""' 2>/dev/null)
+    RESULT=$(python3 -c "
 import sys, re
 body = sys.stdin.read()
 # Check if /use-core-repo keyword exists
@@ -70,7 +99,7 @@ if re.search(r'(?i)/use-core-repo', body):
     else:
         # No PR number specified, use main branch
         print('MAIN')
-" 2>/dev/null || true)
+" <<<"$PR_BODY" 2>/dev/null || true)
     
     if [[ "$RESULT" == PR:* ]]; then
       CORE_PR_NUMBER="${RESULT#PR:}"
@@ -80,6 +109,24 @@ if re.search(r'(?i)/use-core-repo', body):
       USE_CORE_REPO="true"
       echo "Found /use-core-repo keyword - will use main branch"
     fi
+
+    # One "<owner>/<repository> [PR number]" per line, the last occurrence of a repository wins
+    mapfile -t LIB_REPOS < <(python3 -c "
+import re, sys
+repos = {}
+for args in re.findall(r'(?i)/use-lib-repo\b([^\r\n]*)', sys.stdin.read()):
+    m = re.match(r'[ \t]+(?:([\w-]+)/)?([\w.-]*[\w-])(?:[ \t]*#(\d+))?(?=[\s.,;]|$)', args)
+    if m:
+        owner, repo, pr = m.groups()
+        repos[repo.lower()] = f'{owner or \"stm32duino\"}/{repo} {pr or \"\"}'
+    else:
+        print(f'Ignoring invalid keyword: /use-lib-repo{args}', file=sys.stderr)
+print(*repos.values(), sep='\n', end='')
+" <<<"$PR_BODY")
+    for lib_repo in "${LIB_REPOS[@]}"; do
+      read -r repo pr <<<"$lib_repo"
+      echo "Found /use-lib-repo: $repo ${pr:+PR #$pr}"
+    done
   fi
 fi
 
@@ -133,16 +180,67 @@ if [ -z "$LIBRARIES" ]; then
 else
   IFS=',' read -ra LIB_NAME <<<"$LIBRARIES"
   for i in "${LIB_NAME[@]}"; do
-    # Ensure no leading/trailing spaces
-    iws=$(echo "$i" | sed --expression='s/^[[:space:]]*//' --expression='s/[[:space:]]$//')
-    arduino-cli lib install "$iws" || {
+    arduino-cli lib install "$(trim "$i")" || {
       exit 1
     }
   done
 fi
 
-# Symlink the library that needs to be built in the sketchbook
 mkdir --parents "$LIBRARIES_PATH"
+
+# Replace the released libraries by their repository version
+if [ "${#LIB_REPOS[@]}" -gt 0 ]; then
+  LIB_CLONES_PATH=$(mktemp --directory)
+  readonly LIB_CLONES_PATH
+  # Library name -> clone path
+  declare -A LIB_CLONES
+
+  for lib_repo in "${LIB_REPOS[@]}"; do
+    read -r repo pr <<<"$lib_repo"
+    clone_path="$LIB_CLONES_PATH/${repo#*/}"
+    gh repo clone "$repo" "$clone_path" -- --recurse-submodules || {
+      exit 1
+    }
+    if [ -n "$pr" ]; then
+      echo "Checking out $repo PR #$pr..."
+      (cd "$clone_path" && gh pr checkout "$pr" && git submodule update --init --recursive) || {
+        exit 1
+      }
+    fi
+    if [ ! -f "$clone_path/library.properties" ]; then
+      echo -e "\e[31;1m$repo is not an Arduino library!\e[0m"
+      exit 1
+    fi
+    LIB_CLONES["$(library_property "$clone_path" name)"]="$clone_path"
+  done
+
+  # Install missing dependencies first: arduino-cli could overwrite the repository versions
+  for clone_path in "${LIB_CLONES[@]}"; do
+    IFS=',' read -ra depends <<<"$(library_property "$clone_path" depends)"
+    for i in "${depends[@]}"; do
+      # Remove the optional version constraint: "name (>=1.0.0)"
+      name=$(trim "${i%%(*}")
+      if [ -n "$name" ] && [ -z "${LIB_CLONES[$name]}" ] && ! installed_library_path "$name" >/dev/null; then
+        arduino-cli lib install "$name" || {
+          exit 1
+        }
+      fi
+    done
+  done
+
+  for name in "${!LIB_CLONES[@]}"; do
+    clone_path="${LIB_CLONES[$name]}"
+    if released_path=$(installed_library_path "$name"); then
+      rm --recursive --force "$released_path"
+    fi
+    mv "$clone_path" "$LIBRARIES_PATH/" || {
+      exit 1
+    }
+    echo "Using $name from repository: $(git -C "$LIBRARIES_PATH/${clone_path##*/}" log -1 --format='%h %s')"
+  done
+fi
+
+# Symlink the library that needs to be built in the sketchbook
 ln --symbolic "$GITHUB_WORKSPACE" "$LIBRARIES_PATH/." || {
   exit 1
 }
